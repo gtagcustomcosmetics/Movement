@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Movement Only</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#9fd3f5;font-family:system-ui,sans-serif}
+#msg{position:fixed;top:12px;left:50%;transform:translateX(-50%);background:#000a;color:#fff;padding:8px 14px;border-radius:8px;font-size:14px;text-align:center;pointer-events:none}
+#VRButton{position:fixed!important;bottom:16px!important;left:50%!important;right:auto!important;transform:translateX(-50%);min-width:140px;padding:12px 20px!important;z-index:10!important;opacity:1!important;font-size:15px!important;background:#ffd54a!important;color:#000!important;border:0!important;border-radius:10px!important;cursor:pointer}
+#menuBtn{position:fixed;top:12px;left:12px;z-index:20;width:44px;height:44px;border:0;border-radius:10px;background:#000a;color:#fff;font-size:24px;cursor:pointer}
+#menu{position:fixed;top:64px;left:12px;z-index:20;background:#000c;color:#fff;border-radius:10px;padding:12px;display:none;flex-direction:column;gap:8px;min-width:150px}
+#menu.open{display:flex}
+#menu button{padding:10px 16px;border:0;border-radius:8px;font-size:15px;cursor:pointer;background:#444;color:#fff}
+#menu button.on{background:#ffd54a;color:#000}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+</head><body>
+<div id="msg">Click to look · WASD move · Space jump · M menu · or Enter VR</div>
+<button id="menuBtn" aria-label="Menu">&#9776;</button>
+<div id="menu"><b>Movement</b><button data-m="old">Old</button><button data-m="new" class="on">Updated</button></div>
+<script type="module">
+import * as THREE from 'three';
+import {VRButton} from 'three/addons/webxr/VRButton.js';
+
+// movement modes: Old = original values, Updated = Pepper fixes
+const MODES={old:{GRAV:9.8,MAXV:12,PUSH:0.3,FLICK:false,col:0x8a8a8a},new:{GRAV:8,MAXV:10,PUSH:0.05,FLICK:true,col:0x3a2a1e}};
+let M=MODES.new;
+const BOOST=1.12,HR=0.1,BODY_R=0.55,BODY_DROP=0.5,JUMP_V=5.2,SNAP=Math.PI/6;
+const V=(x=0,y=0,z=0)=>new THREE.Vector3(x,y,z),Y=V(0,1,0);
+
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));renderer.setSize(innerWidth,innerHeight);renderer.xr.enabled=true;
+document.body.appendChild(renderer.domElement);
+const vrb=VRButton.createButton(renderer);vrb.id='VRButton';document.body.appendChild(vrb);
+
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x9fd3f5);scene.fog=new THREE.Fog(0x9fd3f5,80,700);
+scene.add(new THREE.HemisphereLight(0xffffff,0x557744,1.2));
+const sun=new THREE.DirectionalLight(0xffffff,1.5);sun.position.set(30,60,20);scene.add(sun);
+
+// flat floor at y=0
+const floor=new THREE.Mesh(new THREE.PlaneGeometry(20000,20000),new THREE.MeshStandardMaterial({color:0x6fae4f,roughness:1}));
+floor.rotation.x=-Math.PI/2;scene.add(floor);
+const grid=new THREE.GridHelper(20000,2000,0x4d8a35,0x4d8a35);grid.position.y=0.002;scene.add(grid);
+
+const cam=new THREE.PerspectiveCamera(75,innerWidth/innerHeight,0.01,2000);
+const rig=new THREE.Group();rig.add(cam);scene.add(rig);
+
+// sphere hands
+const handMat=new THREE.MeshStandardMaterial({color:0x3a2a1e,roughness:0.7});
+const hands=[0,1].map(()=>{const m=new THREE.Mesh(new THREE.SphereGeometry(HR,24,16),handMat);scene.add(m);return m});
+
+// controllers, sorted into left (0) / right (1)
+const ctl=[null,null];
+for(let i=0;i<2;i++){
+  const grip=renderer.xr.getControllerGrip(i);rig.add(grip);
+  grip.addEventListener('connected',e=>{ctl[e.data.handedness==='left'?0:1]={grip,gp:e.data.gamepad}});
+  grip.addEventListener('disconnected',()=>{for(let k=0;k<2;k++)if(ctl[k]&&ctl[k].grip===grip)ctl[k]=null});
+}
+
+const vel=V(),hist=[],prev=[null,null];let was=false,snapHeld=false,xHeld=false;
+const menu=document.getElementById('menu');
+function setMode(m){M=MODES[m];handMat.color.set(M.col);menu.querySelectorAll('button').forEach(b=>b.classList.toggle('on',b.dataset.m===m))}
+function toggleMenu(){if(menu.classList.toggle('open'))document.exitPointerLock()}
+document.getElementById('menuBtn').addEventListener('click',toggleMenu);
+menu.querySelectorAll('button').forEach(b=>b.addEventListener('click',()=>setMode(b.dataset.m)));
+
+// ---- VR: Gorilla Tag arm locomotion ----
+function stepVR(dt){
+  const xc=renderer.xr.getCamera();rig.updateMatrixWorld(true);
+  // right stick snap turn, around your head
+  const gp=ctl[1]&&ctl[1].gp,ax=gp&&gp.axes.length>=4?gp.axes[2]:0;
+  if(Math.abs(ax)>0.7){if(!snapHeld){snapHeld=true;const a=ax>0?-SNAP:SNAP,H=rig.localToWorld(xc.position.clone());
+    rig.rotation.y+=a;rig.position.sub(H).applyAxisAngle(Y,a).add(H);rig.updateMatrixWorld(true);for(const p of prev)if(p)p.applyAxisAngle(Y,a)}}
+  else if(Math.abs(ax)<0.3)snapHeld=false;
+
+  {const gl=ctl[0]&&ctl[0].gp,x=!!(gl&&gl.buttons[4]&&gl.buttons[4].pressed);if(x&&!xHeld)setMode(M===MODES.new?'old':'new');xHeld=x}
+  const hp=rig.localToWorld(xc.position.clone()),w=[null,null],touch=[false,false],disp=V();let touching=false;
+  for(let k=0;k<2;k++){
+    if(!ctl[k]){prev[k]=null;continue}
+    w[k]=ctl[k].grip.getWorldPosition(V());const ow=w[k].clone().sub(hp);
+    if(!prev[k])prev[k]=ow.clone();
+    if(w[k].y<=HR+0.03){const d=ow.clone().sub(prev[k]);if(M.FLICK)d.y=Math.min(d.y,0); // lifting the hand lets go instead of dragging you down, so flicks don't stick
+      disp.sub(d);touching=true;touch[k]=true}
+    prev[k].copy(ow);
+  }
+  const mv=V();
+  if(touching){
+    mv.copy(disp);
+    for(let k=0;k<2;k++)if(touch[k]){const y=w[k].y+mv.y;if(y<HR)mv.y+=Math.min(HR-y,M.PUSH)} // small push-out only, so jitter can't launch you // keep hands out of the floor
+    hist.push(mv.clone().divideScalar(dt));if(hist.length>5)hist.shift();
+    vel.set(0,0,0);hist.forEach(v=>vel.add(v));vel.divideScalar(hist.length);
+    if(vel.length()>M.MAXV)vel.setLength(M.MAXV);
+  }else{
+    if(was){vel.multiplyScalar(BOOST);if(vel.length()>M.MAXV)vel.setLength(M.MAXV)} // launch boost on release
+    hist.length=0;vel.y-=M.GRAV*dt;mv.copy(vel).multiplyScalar(dt);
+  }
+  was=touching;
+  // body sphere vs floor
+  const by=hp.y-BODY_DROP+mv.y;
+  if(by<BODY_R){mv.y+=BODY_R-by;if(vel.y<0)vel.y=0;
+    if(!touching){const f=Math.max(0,1-5*dt);vel.x*=f;vel.z*=f;if(vel.length()<1.5)vel.set(0,0,0)}}
+  rig.position.add(mv);
+  for(let k=0;k<2;k++){const h=hands[k];h.visible=!!w[k];if(w[k]){h.position.copy(w[k]).add(mv);if(h.position.y<HR)h.position.y=HR}}
+}
+
+// ---- Desktop: WASD + mouse look + jump ----
+const key={};let yaw=0,pitch=0;
+addEventListener('keydown',e=>{key[e.code]=true;if(e.code==='KeyM'&&!e.repeat)toggleMenu()});addEventListener('keyup',e=>key[e.code]=false);
+renderer.domElement.addEventListener('click',()=>{menu.classList.remove('open');renderer.domElement.requestPointerLock()});
+document.addEventListener('pointerlockchange',()=>{document.getElementById('msg').style.display=document.pointerLockElement?'none':''});
+addEventListener('mousemove',e=>{if(document.pointerLockElement!==renderer.domElement)return;
+  yaw-=e.movementX*0.0025;pitch=Math.max(-1.5,Math.min(1.5,pitch-e.movementY*0.0025))});
+const HAND_OFF=[V(-0.25,-0.3,-0.5),V(0.25,-0.3,-0.5)];
+function stepPC(dt){
+  const f=(key.KeyW?1:0)-(key.KeyS?1:0),s=(key.KeyD?1:0)-(key.KeyA?1:0);
+  const want=V(-Math.sin(yaw),0,-Math.cos(yaw)).multiplyScalar(f).add(V(Math.cos(yaw),0,-Math.sin(yaw)).multiplyScalar(s));
+  if(want.lengthSq())want.normalize().multiplyScalar(5);
+  const g=rig.position.y<=0,a=Math.min(1,(g?12:3)*dt);
+  vel.x+=(want.x-vel.x)*a;vel.z+=(want.z-vel.z)*a;
+  if(g&&key.Space)vel.y=JUMP_V;
+  vel.y-=M.GRAV*dt;rig.position.addScaledVector(vel,dt);
+  if(rig.position.y<0){rig.position.y=0;if(vel.y<0)vel.y=0}
+  cam.position.set(0,1.6,0);cam.rotation.set(pitch,yaw,0,'YXZ');
+  cam.updateMatrixWorld(true);
+  for(let k=0;k<2;k++){hands[k].visible=true;hands[k].position.copy(HAND_OFF[k]).applyMatrix4(cam.matrixWorld)}
+}
+
+// reset when entering/leaving VR
+renderer.xr.addEventListener('sessionstart',()=>{rig.position.y=0;rig.rotation.set(0,0,0);vel.set(0,0,0);hist.length=0;prev[0]=prev[1]=null;was=false});
+renderer.xr.addEventListener('sessionend',()=>{rig.position.y=0;rig.rotation.set(0,0,0);vel.set(0,0,0)});
+
+addEventListener('resize',()=>{cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight)});
+const clock=new THREE.Clock();
+renderer.setAnimationLoop(()=>{const dt=Math.min(clock.getDelta(),1/30);
+  if(renderer.xr.isPresenting)stepVR(dt);else stepPC(dt);renderer.render(scene,cam)});
+</script>
+</body></html>
