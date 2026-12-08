@@ -14,123 +14,266 @@ html,body{margin:0;height:100%;overflow:hidden;background:#9fd3f5;font-family:sy
 </style>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
 </head><body>
-<div id="msg">Click to look · WASD move · Space jump · M menu · or Enter VR</div>
+<div id="msg">Click to look · WASD move · Space jump · hold Q / E + mouse = arms · P third person · M menu · or Enter VR</div>
 <button id="menuBtn" aria-label="Menu">&#9776;</button>
 <div id="menu"><b>Movement</b><button data-m="old">Old</button><button data-m="new" class="on">Updated</button></div>
 <script type="module">
 import * as THREE from 'three';
 import {VRButton} from 'three/addons/webxr/VRButton.js';
-
-// movement modes: Old = original values, Updated = Pepper fixes
-const MODES={old:{GRAV:9.8,MAXV:12,PUSH:0.3,FLICK:false,col:0x8a8a8a},new:{GRAV:8,MAXV:10,PUSH:0.05,FLICK:true,col:0x3a2a1e}};
-let M=MODES.new;
-const BOOST=1.12,HR=0.1,BODY_R=0.55,BODY_DROP=0.5,JUMP_V=5.2,SNAP=Math.PI/6;
-const V=(x=0,y=0,z=0)=>new THREE.Vector3(x,y,z),Y=V(0,1,0);
-
+// Movement code below is copied from the original Web Tag file. Only the map, the gorilla model and multiplayer are gone.
+const R=0.55, RH=0.1;let GRAV=9.8, MAXV=12;const SENS=0.005, LOOK=0.0025, PI=Math.PI;
+const SIZE=1; // (size changer removed)
+const BODY_LIFT=0.4;
+const V=(x=0,y=0,z=0)=>new THREE.Vector3(x,y,z),_D=V();
 const renderer=new THREE.WebGLRenderer({antialias:true});
 renderer.setPixelRatio(Math.min(devicePixelRatio,2));renderer.setSize(innerWidth,innerHeight);renderer.xr.enabled=true;
 document.body.appendChild(renderer.domElement);
-const vrb=VRButton.createButton(renderer);vrb.id='VRButton';document.body.appendChild(vrb);
-
+{const vrb=VRButton.createButton(renderer);vrb.id='VRButton';document.body.appendChild(vrb);}
 const scene=new THREE.Scene();scene.background=new THREE.Color(0x9fd3f5);scene.fog=new THREE.Fog(0x9fd3f5,80,700);
 scene.add(new THREE.HemisphereLight(0xffffff,0x557744,1.2));
 const sun=new THREE.DirectionalLight(0xffffff,1.5);sun.position.set(30,60,20);scene.add(sun);
-
-// flat floor at y=0
+const XR_DEPTH_NEAR=0.005;
+const cam=new THREE.PerspectiveCamera(75,innerWidth/innerHeight,XR_DEPTH_NEAR,2000);
+const rig=new THREE.Group();scene.add(rig);rig.add(cam);
+// huge flat floor at y=0
 const floor=new THREE.Mesh(new THREE.PlaneGeometry(20000,20000),new THREE.MeshStandardMaterial({color:0x6fae4f,roughness:1}));
 floor.rotation.x=-Math.PI/2;scene.add(floor);
 const grid=new THREE.GridHelper(20000,2000,0x4d8a35,0x4d8a35);grid.position.y=0.002;scene.add(grid);
-
-const cam=new THREE.PerspectiveCamera(75,innerWidth/innerHeight,0.01,2000);
-const rig=new THREE.Group();rig.add(cam);scene.add(rig);
-
 // sphere hands
 const handMat=new THREE.MeshStandardMaterial({color:0x3a2a1e,roughness:0.7});
-const hands=[0,1].map(()=>{const m=new THREE.Mesh(new THREE.SphereGeometry(HR,24,16),handMat);scene.add(m);return m});
+const hands=[0,1].map(()=>{const m=new THREE.Mesh(new THREE.SphereGeometry(RH*SIZE,24,16),handMat);scene.add(m);return m});
 
-// controllers, sorted into left (0) / right (1)
-const ctl=[null,null];
-for(let i=0;i<2;i++){
-  const grip=renderer.xr.getControllerGrip(i);rig.add(grip);
-  grip.addEventListener('connected',e=>{ctl[e.data.handedness==='left'?0:1]={grip,gp:e.data.gamepad}});
-  grip.addEventListener('disconnected',()=>{for(let k=0;k<2;k++)if(ctl[k]&&ctl[k].grip===grip)ctl[k]=null});
+// Flat-floor version of the original MapCol: same API (near / pushOut), exact for a plane at y=0.
+const MapCol={
+  near:(x,y,z,r)=>y<r,
+  pushOut(c,r,contacts){if(c.y>=r)return false;c.y=r;if(contacts)contacts.push(0,1,0);return true}
+};
+const hgt=()=>0;
+const MAX_SUBSTEPS=40;
+// move `pos` by (dx,dy,dz), never more than a third of the body radius between collision checks so nothing can tunnel
+function moveBodyAt(pos,dx,dy,dz,Rs,contacts){
+  const len=Math.sqrt(dx*dx+dy*dy+dz*dz),n=Math.min(MAX_SUBSTEPS,Math.max(1,Math.ceil(len/(0.33*Rs))));
+  const sx=dx/n,sy=dy/n,sz=dz/n;
+  const lift=BODY_LIFT*(Rs/R);pos.y+=lift; // collide with the sphere above the model origin
+  for(let i=0;i<n;i++){pos.x+=sx;pos.y+=sy;pos.z+=sz;MapCol.pushOut(pos,Rs,contacts)}
+  pos.y-=lift;
+}
+// remove the part of the velocity that points into the surfaces we touched; tells the caller about the ground
+function bodyResponse(vel,contacts){
+  let ground=false,impact=0,gy=0;
+  for(let i=0;i<contacts.length;i+=3){
+    const nx=contacts[i],ny=contacts[i+1],nz=contacts[i+2],vn=vel.x*nx+vel.y*ny+vel.z*nz;
+    if(vn<0){if(ny>0.5&&-vn>impact)impact=-vn;vel.x-=nx*vn;vel.y-=ny*vn;vel.z-=nz*vn}
+    if(ny>0.5){ground=true;if(ny>gy)gy=ny}
+  }
+  return {ground,impact,gy};
 }
 
-const vel=V(),hist=[],prev=[null,null];let was=false,snapHeld=false,xHeld=false;
+const _contacts=[],_hpos={x:0,y:0,z:0};
+
+// stand-in for the gorilla rig: shoulders and arm length (tweak to taste)
+const P_RIG={sh:[V(0.3,0.85,0),V(-0.3,0.85,0)],len:[0.9,0.9]};
+function armDir(k,a,b,out){const s=k?-1:1;return out.set(s*Math.sin(b)*Math.cos(a),-Math.cos(b)*Math.cos(a),Math.sin(a)).normalize()}
+function armOffset(g,k,a,b,out){return out.copy(armDir(k,a,b,_D)).multiplyScalar(g.rig.len[k]).add(g.rig.sh[k])}
+const P={g:{group:new THREE.Group(),rig:P_RIG},pos:V(),vel:V(),yaw:0,pitch:0,a:[0,0],b:[.15,.15],prev:[V(),V()],touch:[false,false],ht:[false,false],htT:[0,0],hist:[],third:false,was:false,gait:0,proc:[false,false]};
+const JUMP_V=5.2;
+function reset(){P.pos.set(0,0,0);P.pos.y=(R-BODY_LIFT+0.5)*SIZE;P.vel.set(0,0,0);P.hist=[];P.spawnFrames=180;P.jumpBuf=0;P.coy=0;P.jumpT=0;P.gnd=false;
+  for(let k=0;k<2;k++)armOffset(P.g,k,P.a[k],P.b[k],P.prev[k])}
+reset();
+const handHit=()=>{},whooshSfx=()=>{},landSfx=()=>{},sfxWhoosh=()=>{}; // sounds removed
+
+// Old = original values, Updated = Pepper fixes (lower gravity/top speed, small push-out, VR flick release)
+let PUSH=0.3,UPD=false;
+const flick=d=>{if(UPD)d.y=Math.min(d.y,0);return d};
 const menu=document.getElementById('menu');
-function setMode(m){M=MODES[m];handMat.color.set(M.col);menu.querySelectorAll('button').forEach(b=>b.classList.toggle('on',b.dataset.m===m))}
+function setMode(m){UPD=m==='new';GRAV=UPD?8:9.8;MAXV=UPD?10:12;PUSH=UPD?0.05:0.3;handMat.color.set(UPD?0x3a2a1e:0x8a8a8a);
+  menu.querySelectorAll('button').forEach(b=>b.classList.toggle('on',b.dataset.m===m))}
 function toggleMenu(){if(menu.classList.toggle('open'))document.exitPointerLock()}
 document.getElementById('menuBtn').addEventListener('click',toggleMenu);
 menu.querySelectorAll('button').forEach(b=>b.addEventListener('click',()=>setMode(b.dataset.m)));
+setMode('new');
 
-// ---- VR: Gorilla Tag arm locomotion ----
-function stepVR(dt){
-  const xc=renderer.xr.getCamera();rig.updateMatrixWorld(true);
-  // right stick snap turn, around your head
-  const gp=ctl[1]&&ctl[1].gp,ax=gp&&gp.axes.length>=4?gp.axes[2]:0;
-  if(Math.abs(ax)>0.7){if(!snapHeld){snapHeld=true;const a=ax>0?-SNAP:SNAP,H=rig.localToWorld(xc.position.clone());
-    rig.rotation.y+=a;rig.position.sub(H).applyAxisAngle(Y,a).add(H);rig.updateMatrixWorld(true);for(const p of prev)if(p)p.applyAxisAngle(Y,a)}}
-  else if(Math.abs(ax)<0.3)snapHeld=false;
+// ---------- input (from the original) ----------
+const key={},btn={0:false,2:false};let locked=false;
+addEventListener('keydown',e=>{if(e.code==='KeyM'){e.preventDefault();if(!e.repeat)toggleMenu();return}key[e.code]=true;if(e.code.startsWith('Arrow'))e.preventDefault();if(e.code==='Space'){e.preventDefault();if(!e.repeat)P.jumpBuf=0.15}if(e.code==='KeyV'||e.code==='KeyP'){P.third=!P.third;P.pitch=0}});
+addEventListener('keyup',e=>key[e.code]=false);
+addEventListener('blur',()=>{for(const k in key)key[k]=false;btn[0]=btn[2]=false});
+addEventListener('contextmenu',e=>e.preventDefault());
+renderer.domElement.addEventListener('mousedown',e=>{btn[e.button]=true;menu.classList.remove('open');if(!locked)renderer.domElement.requestPointerLock()});
+addEventListener('mouseup',e=>btn[e.button]=false);
+document.addEventListener('pointerlockchange',()=>{locked=document.pointerLockElement===renderer.domElement;document.getElementById('msg').style.display=locked?'none':''});
+addEventListener('mousemove',e=>{
+  if(!locked)return;
+  const act=[btn[0]||key.KeyQ,btn[2]||key.KeyE];
+  if(!act[0]&&!act[1]){P.yaw-=e.movementX*LOOK;if(P.third)P.pitch=0;else P.pitch=Math.max(-1.4,Math.min(1.4,P.pitch-e.movementY*LOOK));return}
+  for(let k=0;k<2;k++)if(act[k]){
+    P.a[k]=Math.max(-1.4,Math.min(1.6,P.a[k]-e.movementY*SENS));
+    P.b[k]=Math.max(-0.3,Math.min(1.5,P.b[k]+e.movementX*SENS*(k?1:-1)));
+  }
+});
 
-  {const gl=ctl[0]&&ctl[0].gp,x=!!(gl&&gl.buttons[4]&&gl.buttons[4].pressed);if(x&&!xHeld)setMode(M===MODES.new?'old':'new');xHeld=x}
-  const hp=rig.localToWorld(xc.position.clone()),w=[null,null],touch=[false,false],disp=V();let touching=false;
+// ---------- simulation (original stepPlayer) ----------
+const _o=V(),_p=V(),_dl=V(),disp=V(),gq=new THREE.Quaternion();
+function stepPlayer(dt){
+  P.g.group.scale.setScalar(SIZE);const Rs=R*SIZE,RHs=RH*SIZE;_contacts.length=0;
+  const act=[btn[0]||key.KeyQ,btn[2]||key.KeyE];
+  // safety: if the body ever ends up below the floor (bad spawn), lift it back onto the surface
+  if(P.spawnFrames>0){P.spawnFrames--;const gy0=hgt(P.pos.x,P.pos.z,P.pos.y+1.5*SIZE);if(Number.isFinite(gy0)&&P.pos.y<gy0-0.15*SIZE){P.pos.y=gy0+(R-BODY_LIFT)*SIZE;if(P.vel.y<0)P.vel.y=0}}
+  // jumping (Space): works from the ground, with a short grace period after leaving it and a short input buffer
+  P.jumpBuf-=dt;P.coy-=dt;P.jumpT-=dt;
+  if(P.gnd)P.coy=0.15;
+  if(P.jumpBuf>0&&P.coy<=0&&!P.gnd){ // hands holding you up still count as standing
+    const gy1=hgt(P.pos.x,P.pos.z,P.pos.y+1.5*SIZE);if(Number.isFinite(gy1)&&P.pos.y-gy1<0.7*SIZE)P.coy=0.08;
+  }
+  if(P.jumpBuf>0&&P.coy>0){P.vel.set(P.vel.x,JUMP_V*SIZE,P.vel.z);P.jumpBuf=0;P.coy=0;P.jumpT=0.25;P.was=false;P.hist=[];sfxWhoosh(0.5)}
+  // Desktop walking controls: WASD moves relative to the direction you're looking.
+  const forward=(key.KeyW?1:0)-(key.KeyS?1:0);
+  const strafe=(key.KeyD?1:0)-(key.KeyA?1:0);
+  let walkSp=0,mdx=0,mdz=0;
+  if(forward||strafe){
+    const mag=Math.hypot(forward,strafe);
+    const speed=5.5*SIZE*dt/mag;
+    mdx=-Math.sin(P.yaw)*forward+Math.cos(P.yaw)*strafe;mdz=-Math.cos(P.yaw)*forward-Math.sin(P.yaw)*strafe;
+    const x0=P.pos.x,z0=P.pos.z;
+    moveBodyAt(P.pos,mdx*speed,0,mdz*speed,Rs,_contacts);
+    walkSp=Math.hypot(P.pos.x-x0,P.pos.z-z0)/dt; // real speed (0 when you're pushing into a wall)
+    const ml=Math.hypot(mdx,mdz)||1;mdx/=ml;mdz/=ml;
+  }
+  const kx=(key.ArrowRight?1:0)-(key.ArrowLeft?1:0),ky=(key.ArrowDown?1:0)-(key.ArrowUp?1:0);
+  // Arrow keys rotate the PC camera; they do not teleport or reset the player.
+  P.yaw-=kx*2*dt;P.pitch=P.third?0:Math.max(-1.4,Math.min(1.4,P.pitch-ky*2*dt))
+  for(let k=0;k<2;k++)if(act[k]){
+    P.a[k]=Math.max(-1.4,Math.min(1.6,P.a[k]+ky*5*dt));
+    P.b[k]=Math.max(-0.3,Math.min(1.5,P.b[k]+kx*5*dt*(k?1:-1)));
+  }
+  P.g.group.rotation.y=P.yaw+PI;P.g.group.updateMatrixWorld(true);gq.copy(P.g.group.quaternion);
+  // PC knuckle-walk: while walking on the ground, each free arm reaches forward, plants, then drags back, alternating left/right.
+  // These arms are visual only (they don't push the body), so walking speed is unchanged. Holding Q / E still gives you manual control.
+  const walking=!!(forward||strafe)&&P.jumpT<=0&&(P.gnd||P.vel.y>-3*SIZE);
+  // Procedural knuckle-walk: each hand lifts off, swings forward, and PLANTS on the real ground (ray-cast against the map).
+  // A planted hand stays fixed in the world while the body travels over it; IK reaches the arm to it. Cadence follows your actual speed.
+  for(let k=0;k<2;k++){P.proc[k]=walking&&!act[k];if(P.proc[k]){P.touch[k]=false;P.ht[k]=false}
+    if(!act[k]&&!P.touch[k]){P.a[k]+=(0-P.a[k])*Math.min(1,6*dt);P.b[k]+=(0.15-P.b[k])*Math.min(1,6*dt)}}
+  disp.set(0,0,0);let touching=false;const off=[V(),V()],ow=[V(),V()];
   for(let k=0;k<2;k++){
-    if(!ctl[k]){prev[k]=null;continue}
-    w[k]=ctl[k].grip.getWorldPosition(V());const ow=w[k].clone().sub(hp);
-    if(!prev[k])prev[k]=ow.clone();
-    if(w[k].y<=HR+0.03){const d=ow.clone().sub(prev[k]);if(M.FLICK)d.y=Math.min(d.y,0); // lifting the hand lets go instead of dragging you down, so flicks don't stick
-      disp.sub(d);touching=true;touch[k]=true}
-    prev[k].copy(ow);
+    armOffset(P.g,k,P.a[k],P.b[k],off[k]);ow[k].copy(off[k]).applyQuaternion(gq).multiplyScalar(SIZE);
+    _p.copy(P.prev[k]).applyQuaternion(gq).multiplyScalar(SIZE);_dl.subVectors(ow[k],_p);
+    const wx=P.pos.x+ow[k].x,wy=P.pos.y+ow[k].y,wz=P.pos.z+ow[k].z;
+    if(!P.proc[k]&&MapCol.near(wx,wy,wz,RHs+0.03)){disp.sub(_dl);touching=true;P.touch[k]=true;handHit(k,_dl.length()/dt)}else{P.touch[k]=false;P.ht[k]=false}
+    P.prev[k].copy(off[k]);
+  }
+  if(P.jumpT>0){touching=false;P.touch[0]=P.touch[1]=false;P.ht[0]=P.ht[1]=false;disp.set(0,0,0)} // no hand-push while leaving the ground
+  if(touching){
+    moveBodyAt(P.pos,disp.x,disp.y,disp.z,Rs,_contacts);
+    for(let k=0;k<2;k++)if(P.touch[k]){ // a hand that sank into a surface pushes the body back out (body collision still gets the last word)
+      _hpos.x=P.pos.x+ow[k].x;_hpos.y=P.pos.y+ow[k].y;_hpos.z=P.pos.z+ow[k].z;const hx=_hpos.x,hy=_hpos.y,hz=_hpos.z;
+      MapCol.pushOut(_hpos,RHs,null);
+      let cx=_hpos.x-hx,cy=_hpos.y-hy,cz=_hpos.z-hz;const cl=Math.hypot(cx,cy,cz),mx=PUSH*SIZE;
+      if(cl>mx){const f=mx/cl;cx*=f;cy*=f;cz*=f}
+      if(cl>0)moveBodyAt(P.pos,cx,cy,cz,Rs,_contacts);
+    }
+    P.hist.push(disp.clone().divideScalar(dt));if(P.hist.length>5)P.hist.shift();
+    P.vel.set(0,0,0);P.hist.forEach(v=>P.vel.add(v));P.vel.divideScalar(P.hist.length);
+    if(P.vel.length()>(MAXV*SIZE))P.vel.setLength((MAXV*SIZE));
+  }else{
+    if(P.was){P.vel.multiplyScalar(1.12);if(P.vel.length()>(MAXV*SIZE))P.vel.setLength((MAXV*SIZE));whooshSfx(P.vel.length())}
+    P.hist=[];P.vel.y-=GRAV*SIZE*dt;
+    {const sp=P.vel.length(),cap=60*SIZE;if(sp>cap)P.vel.multiplyScalar(cap/sp)}
+    moveBodyAt(P.pos,P.vel.x*dt,P.vel.y*dt,P.vel.z*dt,Rs,_contacts);
+  }
+  P.was=touching;
+  moveBodyAt(P.pos,0,0,0,Rs,_contacts); // final settle: the body always ends the frame outside the map geometry
+  {const cr=bodyResponse(P.vel,_contacts);P.gnd=cr.ground&&P.jumpT<=0;
+    if(cr.ground&&!touching){if(cr.impact>4)landSfx(cr.impact);const f=Math.max(0,1-5*dt);P.vel.x*=f;P.vel.z*=f;
+      if(cr.gy>0.7&&P.vel.length()<1.5&&P.jumpT<=0)P.vel.set(0,0,0)}} // come to rest on ground instead of creeping down slopes
+  // (map-edge clamp removed: the map is huge) -- sphere hands where the arms are
+  for(let k=0;k<2;k++){armOffset(P.g,k,P.a[k],P.b[k],_o);hands[k].visible=true;hands[k].position.copy(_o).applyQuaternion(gq).multiplyScalar(SIZE).add(P.pos)}
+}
+
+// ---------- VR (original setup + stepVR) ----------
+const VS=1.4;
+const grips=[0,1].map(i=>{const g=renderer.xr.getControllerGrip(i);rig.add(g);return g});
+const byHand=[null,null],vrPrev=[null,null],tpOff=V(),_cq=new THREE.Quaternion(),_fw=V(),_rt=V();
+let vrInit=false,vrX=false;const menuOpen=false;
+[0,1].forEach(i=>{const c=renderer.xr.getController(i);rig.add(c);
+  c.addEventListener('connected',e=>{const hd=e.data.handedness==='left'?0:1;byHand[hd]={grip:grips[i],gp:e.data.gamepad};vrPrev[hd]=null});
+  c.addEventListener('disconnected',()=>{for(let k=0;k<2;k++)if(byHand[k]&&byHand[k].grip===grips[i]){byHand[k]=null;vrPrev[k]=null}})});
+renderer.xr.addEventListener('sessionstart',()=>{
+  const s=renderer.xr.getSession();if(s){try{s.updateRenderState({depthNear:XR_DEPTH_NEAR})}catch(e){}}
+  rig.scale.setScalar(VS*SIZE);rig.position.set(P.pos.x,hgt()+0.5*SIZE,P.pos.z);P.vel.set(0,0,0);P.hist=[];tpOff.set(0,0,0);vrInit=true});
+renderer.xr.addEventListener('sessionend',()=>{rig.scale.setScalar(1);rig.position.set(0,0,0);rig.rotation.set(0,0,0);tpOff.set(0,0,0);reset()});
+const _hd=V();
+const SNAP=PI/6,SMOOTH=PI*0.6,_Y=V(0,1,0);let vrSnap=false,turnMode=1;
+let vrYaw=0;const _headLocalQ=new THREE.Quaternion(),_eu=new THREE.Euler();
+function stepVR(dt){
+  rig.position.sub(tpOff);rig.updateMatrixWorld(true);const xc=renderer.xr.getCamera();
+  const head=()=>rig.localToWorld(_hd.copy(xc.position));
+  P.g.group.scale.setScalar(SIZE);const Rs=R*SIZE,RHs=RH*SIZE;
+  if(Math.abs(rig.scale.x-VS*SIZE)>1e-6){ // size changed: rescale the rig around your head so you stay where you are
+    head();const H=_hd.clone();rig.scale.setScalar(VS*SIZE);rig.updateMatrixWorld(true);head();rig.position.add(H.sub(_hd));rig.updateMatrixWorld(true);P.hist=[]}
+  {const gpR=byHand[1]&&byHand[1].gp,ax=gpR&&gpR.axes?(gpR.axes.length>=4?gpR.axes[2]:gpR.axes[0]):0;let tn=0;
+    if(turnMode===1){if(Math.abs(ax)>0.7){if(!vrSnap){vrSnap=true;tn=ax>0?-SNAP:SNAP}}else if(Math.abs(ax)<0.3)vrSnap=false}
+    else if(turnMode===2){vrSnap=false;const a=Math.abs(ax);if(a>0.2)tn=-Math.sign(ax)*((a-0.2)/0.8)*SMOOTH*dt}
+    else vrSnap=false;
+    if(tn&&!menuOpen){ // spin the whole rig around your head so you stay put (your flight direction is NOT rotated)
+      head();const H=_hd.clone();rig.rotation.y+=tn;rig.position.sub(H).applyAxisAngle(_Y,tn).add(H);rig.updateMatrixWorld(true);
+      for(let k=0;k<2;k++)if(vrPrev[k])vrPrev[k].applyAxisAngle(_Y,tn)}}
+  head();const pb=_hd.clone();pb.y-=0.5*SIZE;
+  if(vrInit){rig.position.y+=hgt(pb.x,pb.z)+Rs-BODY_LIFT*SIZE-pb.y;vrInit=false;rig.updateMatrixWorld(true);head();pb.copy(_hd);pb.y-=0.5*SIZE}
+  const hp=_hd.clone(),disp=V(),w=[null,null];let touching=false;
+  for(let k=0;k<2;k++){
+    P.touch[k]=false;const bh=byHand[k];if(!bh){vrPrev[k]=null;continue}
+    w[k]=rig.localToWorld(bh.grip.position.clone());const ow=w[k].clone().sub(hp);
+    if(!vrPrev[k])vrPrev[k]=ow.clone();
+    if(MapCol.near(w[k].x,w[k].y,w[k].z,RHs+0.03)){disp.sub(flick(ow.clone().sub(vrPrev[k])));touching=true;P.touch[k]=true;handHit(k,ow.clone().sub(vrPrev[k]).length()/dt)}else P.ht[k]=false;
+    vrPrev[k].copy(ow);
   }
   const mv=V();
   if(touching){
     mv.copy(disp);
-    for(let k=0;k<2;k++)if(touch[k]){const y=w[k].y+mv.y;if(y<HR)mv.y+=Math.min(HR-y,M.PUSH)} // small push-out only, so jitter can't launch you // keep hands out of the floor
-    hist.push(mv.clone().divideScalar(dt));if(hist.length>5)hist.shift();
-    vel.set(0,0,0);hist.forEach(v=>vel.add(v));vel.divideScalar(hist.length);
-    if(vel.length()>M.MAXV)vel.setLength(M.MAXV);
+    for(let k=0;k<2;k++)if(P.touch[k]){
+      _hpos.x=w[k].x+mv.x;_hpos.y=w[k].y+mv.y;_hpos.z=w[k].z+mv.z;const hx=_hpos.x,hy=_hpos.y,hz=_hpos.z;
+      MapCol.pushOut(_hpos,RHs,null);
+      let cx=_hpos.x-hx,cy=_hpos.y-hy,cz=_hpos.z-hz;const cl=Math.hypot(cx,cy,cz),mxc=PUSH*SIZE;
+      if(cl>mxc){const f=mxc/cl;cx*=f;cy*=f;cz*=f}
+      mv.x+=cx;mv.y+=cy;mv.z+=cz;
+    }
+    P.hist.push(mv.clone().divideScalar(dt));if(P.hist.length>5)P.hist.shift();
+    P.vel.set(0,0,0);P.hist.forEach(v=>P.vel.add(v));P.vel.divideScalar(P.hist.length);
+    if(P.vel.length()>(MAXV*SIZE))P.vel.setLength((MAXV*SIZE));
   }else{
-    if(was){vel.multiplyScalar(BOOST);if(vel.length()>M.MAXV)vel.setLength(M.MAXV)} // launch boost on release
-    hist.length=0;vel.y-=M.GRAV*dt;mv.copy(vel).multiplyScalar(dt);
+    if(P.was){P.vel.multiplyScalar(1.12);if(P.vel.length()>(MAXV*SIZE))P.vel.setLength((MAXV*SIZE));whooshSfx(P.vel.length())}
+    P.hist=[];P.vel.y-=GRAV*SIZE*dt;
+    {const sp=P.vel.length(),cap=60*SIZE;if(sp>cap)P.vel.multiplyScalar(cap/sp)}
+    mv.copy(P.vel).multiplyScalar(dt);
   }
-  was=touching;
-  // body sphere vs floor
-  const by=hp.y-BODY_DROP+mv.y;
-  if(by<BODY_R){mv.y+=BODY_R-by;if(vel.y<0)vel.y=0;
-    if(!touching){const f=Math.max(0,1-5*dt);vel.x*=f;vel.z*=f;if(vel.length()<1.5)vel.set(0,0,0)}}
-  rig.position.add(mv);
-  for(let k=0;k<2;k++){const h=hands[k];h.visible=!!w[k];if(w[k]){h.position.copy(w[k]).add(mv);if(h.position.y<HR)h.position.y=HR}}
+  P.was=touching;
+  _contacts.length=0;
+  {const bp=pb.clone();moveBodyAt(bp,mv.x,mv.y,mv.z,Rs,_contacts);mv.copy(bp).sub(pb)}
+  {const cr=bodyResponse(P.vel,_contacts);
+    if(cr.ground&&!touching){if(cr.impact>4)landSfx(cr.impact);const f=Math.max(0,1-5*dt);P.vel.x*=f;P.vel.z*=f;
+      if(cr.gy>0.7&&P.vel.length()<1.5)P.vel.set(0,0,0)}}
+  const pn=pb.clone().add(mv);
+  if(Math.abs(pn.x)>68){mv.x+=Math.sign(pn.x)*68-pn.x;P.vel.x=0}
+  if(Math.abs(pn.z)>68){mv.z+=Math.sign(pn.z)*68-pn.z;P.vel.z=0}
+  rig.position.add(mv);P.pos.copy(pb).add(mv);
+  for(let k=0;k<2;k++){hands[k].visible=!!w[k];if(w[k])hands[k].position.copy(w[k]).add(mv)}
 }
-
-// ---- Desktop: WASD + mouse look + jump ----
-const key={};let yaw=0,pitch=0;
-addEventListener('keydown',e=>{key[e.code]=true;if(e.code==='KeyM'&&!e.repeat)toggleMenu()});addEventListener('keyup',e=>key[e.code]=false);
-renderer.domElement.addEventListener('click',()=>{menu.classList.remove('open');renderer.domElement.requestPointerLock()});
-document.addEventListener('pointerlockchange',()=>{document.getElementById('msg').style.display=document.pointerLockElement?'none':''});
-addEventListener('mousemove',e=>{if(document.pointerLockElement!==renderer.domElement)return;
-  yaw-=e.movementX*0.0025;pitch=Math.max(-1.5,Math.min(1.5,pitch-e.movementY*0.0025))});
-const HAND_OFF=[V(-0.25,-0.3,-0.5),V(0.25,-0.3,-0.5)];
-function stepPC(dt){
-  const f=(key.KeyW?1:0)-(key.KeyS?1:0),s=(key.KeyD?1:0)-(key.KeyA?1:0);
-  const want=V(-Math.sin(yaw),0,-Math.cos(yaw)).multiplyScalar(f).add(V(Math.cos(yaw),0,-Math.sin(yaw)).multiplyScalar(s));
-  if(want.lengthSq())want.normalize().multiplyScalar(5);
-  const g=rig.position.y<=0,a=Math.min(1,(g?12:3)*dt);
-  vel.x+=(want.x-vel.x)*a;vel.z+=(want.z-vel.z)*a;
-  if(g&&key.Space)vel.y=JUMP_V;
-  vel.y-=M.GRAV*dt;rig.position.addScaledVector(vel,dt);
-  if(rig.position.y<0){rig.position.y=0;if(vel.y<0)vel.y=0}
-  cam.position.set(0,1.6,0);cam.rotation.set(pitch,yaw,0,'YXZ');
-  cam.updateMatrixWorld(true);
-  for(let k=0;k<2;k++){hands[k].visible=true;hands[k].position.copy(HAND_OFF[k]).applyMatrix4(cam.matrixWorld)}
-}
-
-// reset when entering/leaving VR
-renderer.xr.addEventListener('sessionstart',()=>{rig.position.y=0;rig.rotation.set(0,0,0);vel.set(0,0,0);hist.length=0;prev[0]=prev[1]=null;was=false});
-renderer.xr.addEventListener('sessionend',()=>{rig.position.y=0;rig.rotation.set(0,0,0);vel.set(0,0,0)});
 
 addEventListener('resize',()=>{cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight)});
-const clock=new THREE.Clock();
-renderer.setAnimationLoop(()=>{const dt=Math.min(clock.getDelta(),1/30);
-  if(renderer.xr.isPresenting)stepVR(dt);else stepPC(dt);renderer.render(scene,cam)});
+const clock=new THREE.Clock(),EYE=V(0,1.2,0);
+renderer.setAnimationLoop(()=>{
+  const dt=Math.max(1e-4,Math.min(clock.getDelta(),1/30));
+  if(renderer.xr.isPresenting){
+    const g=byHand[0]&&byHand[0].gp,x=!!(g&&g.buttons[4]&&g.buttons[4].pressed);if(x&&!vrX)setMode(UPD?'old':'new');vrX=x; // left X = Old/Updated
+    stepVR(dt);
+  }else{
+    stepPlayer(dt);
+    const f=V(-Math.sin(P.yaw),0,-Math.cos(P.yaw));
+    if(P.third){cam.position.copy(P.pos).addScaledVector(f,-3.2*SIZE).add(V(0,1.4*SIZE,0));cam.lookAt(P.pos)}
+    else{cam.position.copy(P.pos).add(EYE).addScaledVector(f,0.14);cam.rotation.set(P.pitch,P.yaw,0,'YXZ')}
+  }
+  renderer.render(scene,cam);
+});
 </script>
 </body></html>
